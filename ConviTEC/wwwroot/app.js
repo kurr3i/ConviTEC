@@ -84,9 +84,17 @@ const vistas = {
     const d = await api('/catalogo-global');
     const sedes = [...new Set(d.flatMap(p => (p.existencias || []).map(e => e.sede)))];
     const cant = (p, s) => (p.existencias || []).find(e => e.sede === s)?.cantidad ?? '—';
-    return tabla([['Código', p => esc(p.codigo)], ['Producto', p => `<b>${esc(p.nombre)}</b><br><small>${esc(p.descripcion)}</small>`],
+    const estados = (await api('/sincronizacion')).map(e =>
+      `${esc(e.sede)}: ${e.actualizado ? fecha(e.actualizado) : '<b>sin datos</b>'}`).join(' · ');
+    return `<div class="panel"><div class="fila"><span>Última copia recibida — ${estados}</span>
+      <button class="b sec" id="cSync">Actualizar inventarios</button></div></div>` +
+      tabla([['Código', p => esc(p.codigo)], ['Producto', p => `<b>${esc(p.nombre)}</b><br><small>${esc(p.descripcion)}</small>`],
       ['Categoría', p => esc(p.categoria)], ['Precio', p => crc(p.precio), 'n'],
       ...sedes.map(s => [esc(s), p => cant(p, s), 'n'])], d, 'El catálogo global está vacío.');
+  }, () => $('#cSync').onclick = async () => {
+    toast((await api('/sincronizacion', 'POST')).mensaje);
+    // Las respuestas llegan por mensajes: se espera un momento antes de repintar
+    setTimeout(() => $('#cSync') && mostrar('catalogo'), 1500);
   }],
   inventario: ['Inventario local', async () => {
     const d = await api('/inventario');

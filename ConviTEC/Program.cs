@@ -123,6 +123,10 @@ namespace ConviTEC
             // Presentarse: las otras sedes guardan este inventario (y las que arranquen después
             // recibirán el suyo cuando esta sede ya esté escuchando)
             await sincronizarInventario();
+            // Pedir el de las demás: la copia global vive en memoria y se pierde al reiniciar
+            Func<Task> pedirInventarios =
+                () => ManejadoresInventario.PedirInventariosAsync(bus, codigoSede, sedes);
+            await pedirInventarios();
 
 
             // Pedidos: las solicitudes esperan la respuesta hasta 10 segundos
@@ -178,7 +182,7 @@ namespace ConviTEC
             // pedidos                -> /api/pedidos, /api/pedidos/pendientes
             app.MapPedidos(pedidos);
             // sede y catálogo global -> /api/sede, /api/catalogo-global
-            app.MapSede(codigoSede, nombreSede, sedes, inventario, inventarioGlobal);
+            app.MapSede(codigoSede, nombreSede, sedes, inventario, inventarioGlobal, pedirInventarios);
             // ventas y estadísticas  -> /api/ventas, /api/estadisticas
             app.MapVentas(new EstadisticasService(pedidos.ObtenerPedidos, codigoSede));
 

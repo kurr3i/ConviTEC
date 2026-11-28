@@ -11,7 +11,16 @@ namespace ConviTEC.Servicios
     {
         // Clave: el código de la sede; valor: sus unidades disponibles por producto
         private readonly ArbolAVL<string, ItemCantidad[]> _copias = new();
+        // Cuándo llegó la última copia de cada sede (UTC)
+        private readonly ArbolAVL<string, DateTime> _recibidos = new();
         private readonly object _bloqueo = new();
+
+        // Null si desde que arrancó esta sede no se ha recibido nada de la otra
+        public DateTime? UltimaActualizacion(string sede)
+        {
+            lock (_bloqueo)
+                return _recibidos.IntentarObtener(sede, out DateTime fecha) ? fecha : null;
+        }
 
         public void Actualizar(string sede, ItemCantidad[]? disponibles)
         {
@@ -27,6 +36,9 @@ namespace ConviTEC.Servicios
             {
                 if (!_copias.Actualizar(sede, copia))
                     _copias.Insertar(sede, copia);
+
+                if (!_recibidos.Actualizar(sede, DateTime.UtcNow))
+                    _recibidos.Insertar(sede, DateTime.UtcNow);
             }
         }
 
