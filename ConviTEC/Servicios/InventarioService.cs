@@ -13,14 +13,8 @@ namespace ConviTEC.Servicios
     // Cuando exista la TablaHash, las reservas por pedido se pueden pasar a ella.
     public class InventarioService
     {
-        private enum EstadoReserva { Activa, Confirmada, Liberada }
-
-        private class Reserva
-        {
-            public string IdPedido = "";
-            public ItemCantidad[] Items = [];
-            public EstadoReserva Estado;
-        }
+        // Se llama (dentro del bloqueo) cuando cambian las existencias o las reservas
+        public Action<EstadoInventario>? AlCambiar { get; set; }
 
         // Clave: el código en mayúsculas, así la búsqueda no distingue mayúsculas de minúsculas
         private readonly ArbolAVL<string, Producto> _productos = new();
@@ -71,7 +65,42 @@ namespace ConviTEC.Servicios
             return copia;
             
         }
-                // ---------- Catálogo ----------
+                // ---------- Persistencia ----------
+
+        private void Notificar()
+        {
+            AlCambiar?.Invoke(new EstadoInventario
+            {
+                Items = _items.ValoresEnOrden(),
+                Reservas = _reservas.ValoresEnOrden()
+            });
+        }
+
+        // Se llama al iniciar, con el catálogo ya registrado
+        public void Restaurar(EstadoInventario estado)
+        {
+            lock (_bloqueo)
+            {
+                foreach (ItemInventario guardado in estado.Items)
+                {
+                    if (guardado == null || !_items.IntentarObtener(Clave(guardado.Codigo), out ItemInventario item))
+                        throw new InvalidDataException("El inventario guardado tiene un producto desconocido.");
+                    if (guardado.Reservado < 0 || guardado.Reservado > guardado.Total)
+                        throw new InvalidDataException($"Las cantidades de '{item.Codigo}' son inválidas.");
+
+                    item.Total = guardado.Total;
+                    item.Reservado = guardado.Reservado;
+                }
+
+                foreach (Reserva reserva in estado.Reservas)
+                {
+                    if (reserva == null || reserva.Items == null || !_reservas.Insertar(reserva.IdPedido, reserva))
+                        throw new InvalidDataException("Hay una reserva incompleta o repetida.");
+                }
+            }
+        }
+
+        // ---------- Catálogo ----------
 
         // Registra el producto y le crea su inventario en cero
         public void RegistrarProducto(Producto producto)
@@ -140,6 +169,7 @@ namespace ConviTEC.Servicios
                     throw new ArgumentException($"El producto '{codigo}' no está registrado en el catálogo.");
 
                 item.Total += cantidad;
+                Notificar();
                 return CopiarItem(item);
             }
         }
@@ -201,6 +231,7 @@ namespace ConviTEC.Servicios
                         $"No hay existencias suficientes de '{item.Codigo}': disponible {item.Disponible}, solicitado {cantidad}.");
 
                 item.Total -= cantidad;
+                Notificar();
             }
         }
                 // ---------- Reservas por pedido ----------
@@ -240,6 +271,7 @@ namespace ConviTEC.Servicios
 
                 ItemCantidad[] resultado = reservados.ComoArreglo();
                 _reservas.Insertar(id, new Reserva { IdPedido = id, Items = resultado, Estado = EstadoReserva.Activa });
+                Notificar();
 
                 return CopiarItems(resultado);
             }
@@ -265,6 +297,7 @@ namespace ConviTEC.Servicios
                     item.Total -= linea.Cantidad;
                 }
                 reserva.Estado = EstadoReserva.Confirmada;
+                Notificar();
                 return true;
             }
         }
@@ -287,6 +320,7 @@ namespace ConviTEC.Servicios
                     _items.Obtener(Clave(linea.CodigoProducto)).Reservado -= linea.Cantidad;
 
                 reserva.Estado = EstadoReserva.Liberada;
+                Notificar();
                 return true;
             }
         }

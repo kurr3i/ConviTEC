@@ -25,18 +25,13 @@ namespace ConviTEC.Persistencia
             string rutaInventario = Path.Combine(carpetaSede, "inventario.json");
             if (!File.Exists(rutaInventario))
             {
-                ItemInventario[] iniciales =
-                    ExistenciasIniciales(Path.Combine(carpetaIniciales, "existencias.json"), codigoSede);
+                string rutaIniciales = Path.Combine(carpetaIniciales, "existencias.json");
+                var iniciales = new EstadoInventario { Items = ExistenciasIniciales(rutaIniciales, codigoSede) };
                 Repositorio.Guardar(rutaInventario, iniciales);
             }
 
-            foreach (ItemInventario item in Leer<ItemInventario[]>(rutaInventario))
-            {
-                if (item == null || item.Total < 0)
-                    throw new InvalidDataException($"Hay una existencia inválida en {rutaInventario}.");
-                if (item.Total > 0)
-                    inventario.Agregar(item.Codigo, item.Total);
-            }
+            inventario.Restaurar(Leer<EstadoInventario>(rutaInventario));
+            inventario.AlCambiar = estado => Repositorio.Guardar(rutaInventario, estado);
         }
 
         private static T Leer<T>(string ruta) where T : class
