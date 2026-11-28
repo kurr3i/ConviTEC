@@ -75,12 +75,20 @@ namespace ConviTEC
                 Console.Error.WriteLine($"[Distribución] {ex.Message} El recorrido empieza desde la sede.");
             }
 
-            // Usuario y clave desde variables de entorno
-            string rabbitUsuario = builder.Configuration["RABBIT_USUARIO"] ?? "convitec";
-            string rabbitClave = builder.Configuration["RABBIT_CLAVE"] ?? "";
+            // Conexión a RabbitMQ: entorno, archivo local o configuración de la sede
+            ConfiguracionRabbit rabbit;
+            try
+            {
+                rabbit = ConfiguracionRabbit.Resolver(builder.Configuration, Path.Combine(raiz, "config"), rabbitHost);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return;
+            }
 
             // Inicializar el bus de mensajes (RabbitMQ)
-            await using var bus = new BusSedes(codigoSede, sedes, rabbitHost, rabbitUsuario, rabbitClave);
+            await using var bus = new BusSedes(codigoSede, sedes, rabbit.Host, rabbit.Usuario, rabbit.Clave);
             
             
             // Inventario de la sede y copia del inventario de las demás

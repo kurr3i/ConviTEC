@@ -1,0 +1,25 @@
+# RabbitMQ para las cuatro sedes. Se levanta en UNA sola computadora:
+#   docker compose up -d
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: convitec-rabbitmq
+    hostname: convitec-rabbitmq   # nombre fijo: RabbitMQ guarda sus datos según el nombre
+    ports:
+      - "5672:5672"     # mensajes entre sedes
+      - "15672:15672"   # panel web
+    environment:
+      # Un usuario distinto de "guest" puede conectarse desde otras computadoras
+      RABBITMQ_DEFAULT_USER: ${RABBIT_USUARIO:-convitec}
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_CLAVE:?Defina RABBIT_CLAVE en el archivo .env}
+    volumes:
+      - datos-rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  datos-rabbitmq:

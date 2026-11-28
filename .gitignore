@@ -46,3 +46,4 @@ data/*/
 config/*.local.json
 appsettings.Development.json
 secrets.json
+.env
