@@ -133,7 +133,8 @@ namespace ConviTEC.Servicios
             Pedido[] confirmados = ObtenerPorEstado(EstadoPedido.Confirmado);
             EntregaPendiente[] pendientes = new EntregaPendiente[confirmados.Length];
             for (int i = 0; i < confirmados.Length; i++)
-                pendientes[i] = new EntregaPendiente { IdPedido = confirmados[i].Id, Destino = confirmados[i].Destino };
+                pendientes[i] = new EntregaPendiente { IdPedido = confirmados[i].Id, Destino = confirmados[i].Destino,
+                                                     Fecha = confirmados[i].Fecha };
             return pendientes;
         }
 

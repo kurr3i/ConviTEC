@@ -223,6 +223,7 @@ namespace ConviTEC.Servicios
     {
         public string IdPedido { get; set; } = "";
         public string Destino { get; set; } = "";
+        public DateTime Fecha { get; set; }      // decide en qué salida viaja
     }
 
     public class PropuestaEntrega

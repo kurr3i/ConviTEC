@@ -1,3 +1,5 @@
+using ConviTEC.Estructuras;
+
 namespace ConviTEC.Servicios
 {
     // Cada sede hace dos salidas diarias. Un pedido viaja en la primera salida posterior a su
@@ -59,6 +61,19 @@ namespace ConviTEC.Servicios
                     proxima = salida;
             }
             return DateTime.SpecifyKind(proxima, DateTimeKind.Utc);
+        }
+
+        // Los pedidos que viajan en la salida actual
+        public EntregaPendiente[] Filtrar(EntregaPendiente[] pendientes)
+        {
+            DateTime corte = Corte;
+            ListaDinamica<EntregaPendiente> incluidos = new();
+            foreach (EntregaPendiente pendiente in pendientes)
+            {
+                if (pendiente.Fecha <= corte)
+                    incluidos.Agregar(pendiente);
+            }
+            return incluidos.ComoArreglo();
         }
 
         // Adelanta una salida. False si ya hay una en ruta

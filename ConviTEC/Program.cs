@@ -187,7 +187,19 @@ namespace ConviTEC
             // Distribución
             app.MapGet("/api/destinos", () => Results.Ok(distribucion.ObtenerDestinos()));
 
-            MapearEntregas(app, distribucion, rutaRecorrido,
+            // Salidas de las 11:00 a. m. y las 3:00 p. m.
+            var salidas = new SalidasService();
+            string rutaSalidas = Path.Combine(carpetaDatos, "salidas.json");
+            try
+            {
+                salidas.RestaurarEstado(Repositorio.Cargar<EstadoSalidas>(rutaSalidas) ?? new EstadoSalidas());
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
+            {
+                Console.Error.WriteLine($"[Salidas] {ex.Message} Se usa el horario normal.");
+            }
+
+            MapearEntregas(app, distribucion, rutaRecorrido, salidas, rutaSalidas,
                 obtenerPendientes: pedidos.ObtenerPendientesParaEntrega,
                 marcarEntregados: pedidos.MarcarEntregados);
 
@@ -197,19 +209,41 @@ namespace ConviTEC
         // DistribucionService no conoce los pedidos: los recibe de afuera y devuelve
         // cuáles se entregaron, así no queda una dependencia circular con PedidoService
         private static void MapearEntregas(WebApplication app, DistribucionService distribucion, string rutaRecorrido,
-            Func<EntregaPendiente[]> obtenerPendientes, Action<string[], int> marcarEntregados)
+            SalidasService salidas, string rutaSalidas, Func<EntregaPendiente[]> obtenerPendientes, Action<string[], int> marcarEntregados)
         {
             // Evita que dos solicitudes muevan el vehículo al mismo tiempo
             object bloqueo = new();
+
+            app.MapGet("/api/salidas", () =>
+            {
+                lock (bloqueo)
+                {
+                    EntregaPendiente[] todos = obtenerPendientes();
+                    int listos = salidas.Filtrar(todos).Length;
+                    return Results.Ok(new { proxima = salidas.ProximaSalida(), enCurso = salidas.EnCurso,
+                                            listos, enEspera = todos.Length - listos });
+                }
+            });
+
+            app.MapPost("/api/salidas/simular", () =>
+            {
+                lock (bloqueo)
+                {
+                    if (!salidas.Simular())
+                        return Results.Conflict(new { mensaje = "Ya hay una salida en ruta." });
+                    Repositorio.Guardar(rutaSalidas, salidas.ObtenerEstado());
+                    return Results.Ok(new { mensaje = "Salida iniciada con los pedidos confirmados." });
+                }
+            });
 
             app.MapGet("/api/entregas/siguiente", () =>
             {
                 PropuestaEntrega? propuesta;
                 lock (bloqueo)
-                    propuesta = distribucion.CalcularSiguiente(obtenerPendientes());
+                    propuesta = distribucion.CalcularSiguiente(salidas.Filtrar(obtenerPendientes()));
 
                 if (propuesta == null)
-                    return Results.Ok(new { destino = (string?)null, mensaje = "No quedan destinos alcanzables desde la ubicación actual." });
+                    return Results.Ok(new { destino = (string?)null, mensaje = "No hay entregas en esta salida. Los pedidos nuevos esperan la siguiente." });
                 return Results.Ok(propuesta);
             });
 
@@ -218,9 +252,12 @@ namespace ConviTEC
                 ResultadoEntrega? resultado;
                 lock (bloqueo)
                 {
-                    resultado = distribucion.EntregarSiguiente(obtenerPendientes());
+                    DateTime corte = salidas.Corte;
+                    resultado = distribucion.EntregarSiguiente(salidas.Filtrar(obtenerPendientes()));
                     if (resultado != null)
                     {
+                        salidas.RegistrarEntrega(corte, resultado.Finalizado);
+                        Repositorio.Guardar(rutaSalidas, salidas.ObtenerEstado());
                         marcarEntregados(resultado.PedidosEntregados, resultado.TiempoTotal);
                         Repositorio.GuardarRecorrido(rutaRecorrido, distribucion.ObtenerEstado());
                     }

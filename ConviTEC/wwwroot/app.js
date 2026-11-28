@@ -145,14 +145,22 @@ const vistas = {
   }],
   pedidos: ['Historial de pedidos', async () => tabla(colsPedido, await api('/pedidos'))],
   entregas: ['Entregas pendientes', async () => {
-    const p = await api('/pedidos/pendientes');
-    return tabla(colsPedido.filter(c => c[0] !== 'Estado'), p, 'No hay pedidos pendientes de entrega.') +
-      `<div class="panel"><div class="fila"><button class="b" id="eCalc" ${p.length ? '' : 'disabled'}>Calcular siguiente entrega</button></div><div id="eRes"></div></div>`;
+    const p = await api('/pedidos/pendientes'), s = await api('/salidas');
+    const aviso = `<div class="panel"><div class="fila">
+      <span>${s.enCurso ? 'Salida en ruta.' : 'Próxima salida: ' + fecha(s.proxima) + '.'}
+      Pedidos en esta salida: <b>${s.listos}</b> · En espera: <b>${s.enEspera}</b></span>
+      <button class="b sec" id="eSim" ${s.enCurso || !s.enEspera ? 'disabled' : ''}>Simular salida ahora</button></div></div>`;
+    return aviso + tabla(colsPedido.filter(c => c[0] !== 'Estado'), p, 'No hay pedidos pendientes de entrega.') +
+      `<div class="panel"><div class="fila"><button class="b" id="eCalc" ${s.listos ? '' : 'disabled'}>Calcular siguiente entrega</button></div><div id="eRes"></div></div>`;
   }, () => {
+    $('#eSim').onclick = async () => {
+      toast((await api('/salidas/simular', 'POST')).mensaje);
+      mostrar('entregas');
+    };
     const calc = $('#eCalc');
     calc.onclick = async () => {
       const r = await api('/entregas/siguiente');
-      if (!r || !r.destino) { $('#eRes').innerHTML = '<div class="msg mal">No quedan destinos alcanzables desde la ubicación actual.</div>'; return; }
+      if (!r || !r.destino) { $('#eRes').innerHTML = '<div class="msg mal">No hay entregas en esta salida.</div>'; return; }
       $('#eRes').innerHTML = `<h2>Siguiente: ${esc(r.destino)} (${min(r.tiempo)})</h2>${rutaHtml(r.camino)}
         <p>Pedidos en esta visita: ${esc((r.pedidos || []).join(', '))}</p>
         <button class="b" id="eOk">Entregar y continuar</button>`;
