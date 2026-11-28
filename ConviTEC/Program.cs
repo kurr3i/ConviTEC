@@ -172,8 +172,7 @@ namespace ConviTEC
             // sede y catálogo global -> /api/sede, /api/catalogo-global
             app.MapSede(codigoSede, nombreSede, sedes, inventario, inventarioGlobal);
             // ventas y estadísticas  -> /api/ventas, /api/estadisticas
-            // TODO: cambiar SinVentas por EstadisticasService
-            app.MapVentas(new SinVentas());
+            app.MapVentas(new EstadisticasService(pedidos.ObtenerPedidos, codigoSede));
 
             
 

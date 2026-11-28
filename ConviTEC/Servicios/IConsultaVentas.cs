@@ -29,13 +29,4 @@ namespace ConviTEC.Servicios
 
     // Rendimiento = monto de la venta / minutos de traslado
     public record PedidoRendimiento(string PedidoId, decimal Monto, int TiempoTraslado, decimal Rendimiento);
-
-    // Provisional: responde vacío hasta que exista EstadisticasService
-    public class SinVentas : IConsultaVentas
-    {
-        public VentaResumen[] ObtenerHistorial() => [];
-        public ProductoVendido? ObtenerProductoEstrella() => null;
-        public ProductoVendido[] ObtenerMasVendidos(int limite) => [];
-        public PedidoRendimiento[] ObtenerPeoresPedidos(int limite) => [];
-    }
 }
