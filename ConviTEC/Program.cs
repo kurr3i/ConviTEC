@@ -85,7 +85,15 @@ namespace ConviTEC
             
             // Inventario de la sede y copia del inventario de las demás
             var inventario = new InventarioService();
-            DatosDemo.Cargar(inventario, codigoSede);   // TODO: reemplazar por la carga desde archivos (Repositorio)
+            try
+            {
+                DatosSede.Cargar(inventario, Path.Combine(raiz, "data"), carpetaDatos, codigoSede);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is ArgumentException)
+            {
+                Console.Error.WriteLine($"No se pudieron cargar los datos de la sede: {ex.Message}");
+                return;
+            }
             var inventarioGlobal = new InventarioGlobal();
 
             // Avisa a las otras sedes cómo quedó el inventario de esta
@@ -115,7 +123,19 @@ namespace ConviTEC
                 enviar: bus.EnviarAsync,
                 alCambiarInventario: sincronizarInventario);
 
-            // TODO: recuperar el estado desde los archivos (Repositorio)
+            // Historial de pedidos: se recupera y desde aquí cada cambio se guarda
+            string rutaPedidos = Path.Combine(carpetaDatos, "pedidos.json");
+            try
+            {
+                pedidos.Restaurar(Repositorio.Cargar<Pedido[]>(rutaPedidos) ?? []);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
+            {
+                // No se continúa: guardar encima borraría el historial
+                Console.Error.WriteLine($"No se pudo recuperar el historial de pedidos: {ex.Message}");
+                return;
+            }
+            pedidos.AlCambiar = historial => Repositorio.Guardar(rutaPedidos, historial);
 
             var app = builder.Build();
 

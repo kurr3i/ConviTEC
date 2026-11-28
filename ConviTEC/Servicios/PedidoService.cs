@@ -35,6 +35,9 @@ namespace ConviTEC.Servicios
         private readonly ListaDinamica<Pedido> _pedidos = new();
         private readonly object _bloqueo = new();
 
+        // Se llama cuando cambia el historial, para guardarlo en disco
+        public Action<Pedido[]>? AlCambiar { get; set; }
+
         // Lo escucha quien genera las ventas
         public event Action<Pedido>? PedidoEntregado;
 
@@ -61,6 +64,34 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
                 _pedidos.Agregar(pedido);
+            Persistir();
+        }
+
+        // Dentro del bloqueo para que dos hilos no escriban el archivo a la vez
+        private void Persistir()
+        {
+            lock (_bloqueo)
+                AlCambiar?.Invoke(_pedidos.ComoArreglo());
+        }
+
+        // Recupera el historial guardado. Se llama al iniciar, antes de registrar pedidos
+        public void Restaurar(Pedido[] guardados)
+        {
+            lock (_bloqueo)
+            {
+                if (!_pedidos.EstaVacia)
+                    throw new InvalidOperationException("El historial solo se puede restaurar al iniciar.");
+
+                foreach (Pedido pedido in guardados)
+                {
+                    if (pedido == null || string.IsNullOrWhiteSpace(pedido.Id) || pedido.Detalle == null)
+                        throw new InvalidDataException("Hay un pedido incompleto en el historial guardado.");
+                    if (_pedidos.BuscarIndice(p => p.Id == pedido.Id) != -1)
+                        throw new InvalidDataException($"El pedido {pedido.Id} está repetido en el historial.");
+
+                    _pedidos.Agregar(pedido);
+                }
+            }
         }
 
         private static Pedido Rechazar(Pedido pedido, string motivo)
@@ -123,6 +154,8 @@ namespace ConviTEC.Servicios
                 pedido.FechaEntrega = DateTime.UtcNow;
                 entregados[n++] = pedido;
             }
+
+            Persistir();
 
             for (int i = 0; i < n; i++)
                 PedidoEntregado?.Invoke(entregados[i]);
@@ -253,6 +286,13 @@ namespace ConviTEC.Servicios
         }        
 
         public async Task<Pedido> RegistrarAsync(string destino, ItemCantidad[] solicitados)
+        {
+            Pedido pedido = await ProcesarAsync(destino, solicitados);
+            Persistir();    // guarda el estado final: confirmado, cancelado o rechazado
+            return pedido;
+        }
+
+        private async Task<Pedido> ProcesarAsync(string destino, ItemCantidad[] solicitados)
         {
             var pedido = new Pedido
             {
