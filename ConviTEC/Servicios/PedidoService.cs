@@ -387,27 +387,94 @@ namespace ConviTEC.Servicios
                 }
             }
 
-            // 5. Todo reservado: confirmar en todas partes
+            // 5. Todo reservado: se guarda antes de confirmar, para poder terminar si hay un cierre
             pedido.Estado = EstadoPedido.Reservado;
             pedido.Detalle = ConstruirDetalle(locales, asignaciones);
+            Persistir();
 
-            foreach (string sedeContactada in contactadas.ComoArreglo())
+            await ConfirmarAsync(pedido, contactadas.ComoArreglo());
+            return pedido;
+        }
+
+        // Confirmar es idempotente en cada sede, así que se puede repetir sin descontar dos veces
+        private async Task ConfirmarAsync(Pedido pedido, string[] sedes)
+        {
+            foreach (string sede in sedes)
             {
                 try
                 {
-                    await _enviar(Mensaje.Crear(TipoMensaje.ConfirmarReserva, _codigoSede, sedeContactada,
+                    await _enviar(Mensaje.Crear(TipoMensaje.ConfirmarReserva, _codigoSede, sede,
                                                 new ConfirmarReserva { IdPedido = pedido.Id }));
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"[Pedidos] No se pudo enviar ConfirmarReserva a {sedeContactada}: {ex.Message}");
+                    Console.Error.WriteLine($"[Pedidos] No se pudo enviar ConfirmarReserva a {sede}: {ex.Message}");
                 }
             }
 
             _inventario.Confirmar(pedido.Id);
             pedido.Estado = EstadoPedido.Confirmado;
             await NotificarCambioAsync();
-            return pedido;
+        }
+
+        // Al iniciar: termina o cancela lo que quedó a medias y cuadra las reservas propias
+        public async Task RecuperarAsync(string[] sedes)
+        {
+            ListaDinamica<string> otras = new();
+            foreach (string sede in sedes)
+            {
+                if (sede != _codigoSede)
+                    otras.Agregar(sede);
+            }
+
+            foreach (Pedido pedido in ObtenerPedidos())
+            {
+                switch (pedido.Estado)
+                {
+                    case EstadoPedido.Pendiente:
+                        // No se sabe a quién se alcanzó a pedir: se avisa a todas
+                        await CancelarAsync(pedido, "El pedido se interrumpió por un cierre de la sede.",
+                                            otras.ComoArreglo());
+                        break;
+
+                    case EstadoPedido.Reservado:
+                        await ConfirmarAsync(pedido, SedesRemotas(pedido));
+                        break;
+
+                    case EstadoPedido.Confirmado:
+                    case EstadoPedido.Entregado:
+                        if (UsaInventarioPropio(pedido) && !_inventario.Confirmar(pedido.Id))
+                            throw new InvalidDataException(
+                                $"El pedido {pedido.Id} no coincide con las reservas del inventario.");
+                        break;
+
+                    default:    // cancelado o rechazado: no debe retener unidades
+                        _inventario.Liberar(pedido.Id);
+                        break;
+                }
+            }
+            Persistir();
+        }
+
+        private bool UsaInventarioPropio(Pedido pedido)
+        {
+            foreach (DetallePedido linea in pedido.Detalle)
+            {
+                if (linea.SedeOrigen == _codigoSede)
+                    return true;
+            }
+            return false;
+        }
+
+        private string[] SedesRemotas(Pedido pedido)
+        {
+            ListaDinamica<string> sedes = new();
+            foreach (DetallePedido linea in pedido.Detalle)
+            {
+                if (linea.SedeOrigen != _codigoSede && sedes.BuscarIndice(s => s == linea.SedeOrigen) == -1)
+                    sedes.Agregar(linea.SedeOrigen);
+            }
+            return sedes.ComoArreglo();
         }
     }
 }

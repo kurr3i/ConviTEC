@@ -139,6 +139,16 @@ namespace ConviTEC
             }
             pedidos.AlCambiar = historial => Repositorio.Guardar(rutaPedidos, historial);
 
+            try
+            {
+                await pedidos.RecuperarAsync(sedes);
+            }
+            catch (InvalidDataException ex)
+            {
+                Console.Error.WriteLine($"Los datos guardados no son consistentes: {ex.Message}");
+                return;
+            }
+
             var app = builder.Build();
 
             // Frontend estático (wwwroot)
