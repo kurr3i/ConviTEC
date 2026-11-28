@@ -96,7 +96,39 @@ namespace ConviTEC.Servicios
                 {
                     if (reserva == null || reserva.Items == null || !_reservas.Insertar(reserva.IdPedido, reserva))
                         throw new InvalidDataException("Hay una reserva incompleta o repetida.");
+
+                    foreach (ItemCantidad linea in reserva.Items)
+                    {
+                        if (linea == null || linea.Cantidad <= 0 || !_items.Contiene(Clave(linea.CodigoProducto)))
+                            throw new InvalidDataException($"La reserva {reserva.IdPedido} tiene una línea inválida.");
+                    }
                 }
+
+                VerificarReservado();
+            }
+        }
+
+        // Lo reservado de cada producto debe ser la suma de las reservas activas
+        private void VerificarReservado()
+        {
+            foreach (ItemInventario item in _items.ValoresEnOrden())
+            {
+                long suma = 0;
+                foreach (Reserva reserva in _reservas.ValoresEnOrden())
+                {
+                    if (reserva.Estado != EstadoReserva.Activa)
+                        continue;
+
+                    foreach (ItemCantidad linea in reserva.Items)
+                    {
+                        if (Clave(linea.CodigoProducto) == Clave(item.Codigo))
+                            suma += linea.Cantidad;
+                    }
+                }
+
+                if (suma != item.Reservado)
+                    throw new InvalidDataException(
+                        $"'{item.Codigo}' indica {item.Reservado} reservadas, pero las reservas suman {suma}.");
             }
         }
 

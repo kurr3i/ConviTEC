@@ -127,7 +127,9 @@ namespace ConviTEC
             string rutaPedidos = Path.Combine(carpetaDatos, "pedidos.json");
             try
             {
-                pedidos.Restaurar(Repositorio.Cargar<Pedido[]>(rutaPedidos) ?? []);
+                Pedido[] guardados = Repositorio.Cargar<Pedido[]>(rutaPedidos) ?? [];
+                ValidadorIntegridad.ValidarPedidos(guardados, inventario);
+                pedidos.Restaurar(guardados);
             }
             catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
             {
