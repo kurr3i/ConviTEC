@@ -20,8 +20,7 @@ namespace ConviTEC.Servicios
         private class Asignacion
         {
             public string Sede = "";
-            public ItemCantidad[] Items = [];
-            public int Cantidad;
+            public ListaDinamica<ItemCantidad> Items = new();
         }
 
         private readonly InventarioService _inventario;
@@ -32,9 +31,12 @@ namespace ConviTEC.Servicios
         private readonly Func<Mensaje, Task> _enviar;
         private readonly Func<Task>? _alCambiarInventario;
 
-        private Pedido[] _pedidos = new Pedido[16];
-        private int _cantidadPedidos;
+        // Historial en orden de registro
+        private readonly ListaDinamica<Pedido> _pedidos = new();
         private readonly object _bloqueo = new();
+
+        // Se llama cuando cambia el historial, para guardarlo en disco
+        public Action<Pedido[]>? AlCambiar { get; set; }
 
         // Lo escucha quien genera las ventas
         public event Action<Pedido>? PedidoEntregado;
@@ -61,7 +63,35 @@ namespace ConviTEC.Servicios
         private void GuardarPedido(Pedido pedido)
         {
             lock (_bloqueo)
-                Arreglos.Agregar(ref _pedidos, ref _cantidadPedidos, pedido);
+                _pedidos.Agregar(pedido);
+            Persistir();
+        }
+
+        // Dentro del bloqueo para que dos hilos no escriban el archivo a la vez
+        private void Persistir()
+        {
+            lock (_bloqueo)
+                AlCambiar?.Invoke(_pedidos.ComoArreglo());
+        }
+
+        // Recupera el historial guardado. Se llama al iniciar, antes de registrar pedidos
+        public void Restaurar(Pedido[] guardados)
+        {
+            lock (_bloqueo)
+            {
+                if (!_pedidos.EstaVacia)
+                    throw new InvalidOperationException("El historial solo se puede restaurar al iniciar.");
+
+                foreach (Pedido pedido in guardados)
+                {
+                    if (pedido == null || string.IsNullOrWhiteSpace(pedido.Id) || pedido.Detalle == null)
+                        throw new InvalidDataException("Hay un pedido incompleto en el historial guardado.");
+                    if (_pedidos.BuscarIndice(p => p.Id == pedido.Id) != -1)
+                        throw new InvalidDataException($"El pedido {pedido.Id} está repetido en el historial.");
+
+                    _pedidos.Agregar(pedido);
+                }
+            }
         }
 
         private static Pedido Rechazar(Pedido pedido, string motivo)
@@ -74,30 +104,27 @@ namespace ConviTEC.Servicios
         public Pedido[] ObtenerPedidos()
         {
             lock (_bloqueo)
-                return Arreglos.Copiar(_pedidos, _cantidadPedidos);
+                return _pedidos.ComoArreglo();
         }
 
         public Pedido? ObtenerPedido(string id)
         {
-            foreach (Pedido pedido in ObtenerPedidos())
+            lock (_bloqueo)
             {
-                if (pedido.Id == id)
-                    return pedido;
+                int pos = _pedidos.BuscarIndice(p => p.Id == id);
+                return pos == -1 ? null : _pedidos.Obtener(pos);
             }
-            return null;
         }
 
         public Pedido[] ObtenerPorEstado(EstadoPedido estado)
         {
-            Pedido[] todos = ObtenerPedidos();
-            Pedido[] filtrados = new Pedido[todos.Length];
-            int n = 0;
-            foreach (Pedido pedido in todos)
+            ListaDinamica<Pedido> filtrados = new();
+            foreach (Pedido pedido in ObtenerPedidos())
             {
                 if (pedido.Estado == estado)
-                    filtrados[n++] = pedido;
+                    filtrados.Agregar(pedido);
             }
-            return Arreglos.Copiar(filtrados, n);
+            return filtrados.ComoArreglo();
         }
 
         // Para DistribucionService: pedidos confirmados, el más viejo primero
@@ -106,7 +133,8 @@ namespace ConviTEC.Servicios
             Pedido[] confirmados = ObtenerPorEstado(EstadoPedido.Confirmado);
             EntregaPendiente[] pendientes = new EntregaPendiente[confirmados.Length];
             for (int i = 0; i < confirmados.Length; i++)
-                pendientes[i] = new EntregaPendiente { IdPedido = confirmados[i].Id, Destino = confirmados[i].Destino };
+                pendientes[i] = new EntregaPendiente { IdPedido = confirmados[i].Id, Destino = confirmados[i].Destino,
+                                                     Fecha = confirmados[i].Fecha };
             return pendientes;
         }
 
@@ -128,25 +156,27 @@ namespace ConviTEC.Servicios
                 entregados[n++] = pedido;
             }
 
+            Persistir();
+
             for (int i = 0; i < n; i++)
                 PedidoEntregado?.Invoke(entregados[i]);
         }
 
         // Libera lo propio y avisa a las sedes contactadas (Liberar es idempotente: no hace daño de más)
-        private async Task<Pedido> CancelarAsync(Pedido pedido, string motivo, string[] contactadas, int cantidad)
+        private async Task<Pedido> CancelarAsync(Pedido pedido, string motivo, string[] contactadas)
         {
             _inventario.Liberar(pedido.Id);
 
-            for (int i = 0; i < cantidad; i++)
+            foreach (string sede in contactadas)
             {
                 try
                 {
-                    await _enviar(Mensaje.Crear(TipoMensaje.LiberarReserva, _codigoSede, contactadas[i],
+                    await _enviar(Mensaje.Crear(TipoMensaje.LiberarReserva, _codigoSede, sede,
                                                 new LiberarReserva { IdPedido = pedido.Id }));
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"[Pedidos] No se pudo enviar LiberarReserva a {contactadas[i]}: {ex.Message}");
+                    Console.Error.WriteLine($"[Pedidos] No se pudo enviar LiberarReserva a {sede}: {ex.Message}");
                 }
             }
 
@@ -174,16 +204,15 @@ namespace ConviTEC.Servicios
         // Lo pedido menos lo ya reservado en la sede propia
         private static ItemCantidad[] Restar(ItemCantidad[] pedidos, ItemCantidad[] reservados)
         {
-            ItemCantidad[] resultado = new ItemCantidad[pedidos.Length];
-            int n = 0;
+            ListaDinamica<ItemCantidad> resultado = new();
 
             foreach (ItemCantidad pedido in pedidos)
             {
                 int falta = pedido.Cantidad - CantidadDe(reservados, pedido.CodigoProducto);
                 if (falta > 0)
-                    resultado[n++] = new ItemCantidad { CodigoProducto = pedido.CodigoProducto, Cantidad = falta };
+                    resultado.Agregar(new ItemCantidad { CodigoProducto = pedido.CodigoProducto, Cantidad = falta });
             }
-            return Arreglos.Copiar(resultado, n);
+            return resultado.ComoArreglo();
         }
 
         private static int CantidadDe(ItemCantidad[] items, string codigo)
@@ -198,56 +227,50 @@ namespace ConviTEC.Servicios
         }
 
         // True si lo reservado cubre todo lo pedido
-        private static bool Cubre(ItemCantidad[] reservados, ItemCantidad[] pedidos, int cantidadPedidos)
+        private static bool Cubre(ItemCantidad[] reservados, ItemCantidad[] pedidos)
         {
-            for (int i = 0; i < cantidadPedidos; i++)
+            foreach (ItemCantidad pedido in pedidos)
             {
-                if (CantidadDe(reservados, pedidos[i].CodigoProducto) < pedidos[i].Cantidad)
+                if (CantidadDe(reservados, pedido.CodigoProducto) < pedido.Cantidad)
                     return false;
             }
             return true;
         }
 
-        private static void AgregarAsignacion(ref Asignacion[] asignaciones, ref int cantidad,
+        private static void AgregarAsignacion(ListaDinamica<Asignacion> asignaciones,
                                               string sede, string codigoProducto, int unidades)
         {
-            Asignacion? existente = null;
-            for (int i = 0; i < cantidad; i++)
+            int pos = asignaciones.BuscarIndice(a => a.Sede == sede);
+            Asignacion asignacion;
+
+            if (pos == -1)
             {
-                if (asignaciones[i].Sede == sede)
-                {
-                    existente = asignaciones[i];
-                    break;
-                }
+                asignacion = new Asignacion { Sede = sede };
+                asignaciones.Agregar(asignacion);
+            }
+            else
+            {
+                asignacion = asignaciones.Obtener(pos);
             }
 
-            if (existente == null)
-            {
-                existente = new Asignacion { Sede = sede };
-                Arreglos.Agregar(ref asignaciones, ref cantidad, existente);
-            }
-
-            Arreglos.Agregar(ref existente.Items, ref existente.Cantidad,
-                             new ItemCantidad { CodigoProducto = codigoProducto, Cantidad = unidades });
+            asignacion.Items.Agregar(new ItemCantidad { CodigoProducto = codigoProducto, Cantidad = unidades });
         }
+
         // Una línea por producto y sede de origen, con el precio del catálogo
-        private DetallePedido[] ConstruirDetalle(ItemCantidad[] locales, Asignacion[] asignaciones, int cantidadAsignaciones)
+        private DetallePedido[] ConstruirDetalle(ItemCantidad[] locales, ListaDinamica<Asignacion> asignaciones)
         {
-            DetallePedido[] detalle = new DetallePedido[4];
-            int n = 0;
+            ListaDinamica<DetallePedido> detalle = new();
 
             foreach (ItemCantidad local in locales)
-                Arreglos.Agregar(ref detalle, ref n, NuevaLinea(local.CodigoProducto, local.Cantidad, _codigoSede));
+                detalle.Agregar(NuevaLinea(local.CodigoProducto, local.Cantidad, _codigoSede));
 
-            for (int i = 0; i < cantidadAsignaciones; i++)
+            foreach (Asignacion asignacion in asignaciones.ComoArreglo())
             {
-                Asignacion asignacion = asignaciones[i];
-                for (int j = 0; j < asignacion.Cantidad; j++)
-                    Arreglos.Agregar(ref detalle, ref n,
-                        NuevaLinea(asignacion.Items[j].CodigoProducto, asignacion.Items[j].Cantidad, asignacion.Sede));
+                foreach (ItemCantidad item in asignacion.Items.ComoArreglo())
+                    detalle.Agregar(NuevaLinea(item.CodigoProducto, item.Cantidad, asignacion.Sede));
             }
 
-            return Arreglos.Copiar(detalle, n);
+            return detalle.ComoArreglo();
         }
 
         private DetallePedido NuevaLinea(string codigo, int cantidad, string sedeOrigen)
@@ -264,6 +287,13 @@ namespace ConviTEC.Servicios
         }        
 
         public async Task<Pedido> RegistrarAsync(string destino, ItemCantidad[] solicitados)
+        {
+            Pedido pedido = await ProcesarAsync(destino, solicitados);
+            Persistir();    // guarda el estado final: confirmado, cancelado o rechazado
+            return pedido;
+        }
+
+        private async Task<Pedido> ProcesarAsync(string destino, ItemCantidad[] solicitados)
         {
             var pedido = new Pedido
             {
@@ -294,46 +324,41 @@ namespace ConviTEC.Servicios
             ItemCantidad[] faltantes = Restar(items, locales);
 
             // 3. Repartir lo que falta entre las otras sedes, siempre empezando por la que más tiene
-            Asignacion[] asignaciones = new Asignacion[4];
-            int cantidadAsignaciones = 0;
+            ListaDinamica<Asignacion> asignaciones = new();
 
             foreach (ItemCantidad faltante in faltantes)
             {
                 int restante = faltante.Cantidad;
-                string[] excluidas = new string[4];
-                int cantidadExcluidas = 0;
-                Arreglos.Agregar(ref excluidas, ref cantidadExcluidas, _codigoSede);
+                ListaDinamica<string> excluidas = new();
+                excluidas.Agregar(_codigoSede);
 
                 while (restante > 0)
                 {
-                    string? sede = _global.SedeConMas(faltante.CodigoProducto,
-                                                      Arreglos.Copiar(excluidas, cantidadExcluidas));
+                    string? sede = _global.SedeConMas(faltante.CodigoProducto, excluidas.ComoArreglo());
                     if (sede == null)
                         return await CancelarAsync(pedido,
-                            $"No hay existencias suficientes de '{faltante.CodigoProducto}' en la red de sedes.", [], 0);
+                            $"No hay existencias suficientes de '{faltante.CodigoProducto}' en la red de sedes.", []);
 
                     int toma = Math.Min(_global.Disponible(sede, faltante.CodigoProducto), restante);
-                    AgregarAsignacion(ref asignaciones, ref cantidadAsignaciones, sede, faltante.CodigoProducto, toma);
+                    AgregarAsignacion(asignaciones, sede, faltante.CodigoProducto, toma);
                     restante -= toma;
-                    Arreglos.Agregar(ref excluidas, ref cantidadExcluidas, sede);
+                    excluidas.Agregar(sede);
                 }
             }
 
             // 4. Pedir a cada sede. Cualquier fallo cancela todo; a las sedes contactadas se les avisa
             // aunque no hayan respondido, porque podrían haber reservado cuando ya no esperábamos.
-            string[] contactadas = new string[4];
-            int cantidadContactadas = 0;
+            ListaDinamica<string> contactadas = new();
 
-            for (int i = 0; i < cantidadAsignaciones; i++)
+            foreach (Asignacion asignacion in asignaciones.ComoArreglo())
             {
-                Asignacion asignacion = asignaciones[i];
-                Arreglos.Agregar(ref contactadas, ref cantidadContactadas, asignacion.Sede);
+                contactadas.Agregar(asignacion.Sede);
 
                 Mensaje solicitud = Mensaje.Crear(TipoMensaje.SolicitudReserva, _codigoSede, asignacion.Sede,
                     new SolicitudReserva
                     {
                         IdPedido = pedido.Id,
-                        Items = Arreglos.Copiar(asignacion.Items, asignacion.Cantidad)
+                        Items = asignacion.Items.ComoArreglo()
                     });
 
                 RespuestaReserva? respuesta;
@@ -344,46 +369,113 @@ namespace ConviTEC.Servicios
                 }
                 catch (TimeoutException ex)
                 {
-                    return await CancelarAsync(pedido, ex.Message, contactadas, cantidadContactadas);
+                    return await CancelarAsync(pedido, ex.Message, contactadas.ComoArreglo());
                 }
                 catch (Exception ex)
                 {
                     return await CancelarAsync(pedido,
                         $"Error de comunicación con la sede {asignacion.Sede}: {ex.Message}",
-                        contactadas, cantidadContactadas);
+                        contactadas.ComoArreglo());
                 }
 
-                if (respuesta == null || !Cubre(respuesta.Reservados ?? [], asignacion.Items, asignacion.Cantidad))
+                if (respuesta == null || !Cubre(respuesta.Reservados ?? [], asignacion.Items.ComoArreglo()))
                 {
                     string detalle = string.IsNullOrWhiteSpace(respuesta?.Motivo)
                         ? "no pudo reservar todo lo solicitado"
                         : respuesta.Motivo;
                     return await CancelarAsync(pedido, $"La sede {asignacion.Sede}: {detalle}",
-                                               contactadas, cantidadContactadas);
+                                               contactadas.ComoArreglo());
                 }
             }
 
-            // 5. Todo reservado: confirmar en todas partes
+            // 5. Todo reservado: se guarda antes de confirmar, para poder terminar si hay un cierre
             pedido.Estado = EstadoPedido.Reservado;
-            pedido.Detalle = ConstruirDetalle(locales, asignaciones, cantidadAsignaciones);
+            pedido.Detalle = ConstruirDetalle(locales, asignaciones);
+            Persistir();
 
-            for (int i = 0; i < cantidadContactadas; i++)
+            await ConfirmarAsync(pedido, contactadas.ComoArreglo());
+            return pedido;
+        }
+
+        // Confirmar es idempotente en cada sede, así que se puede repetir sin descontar dos veces
+        private async Task ConfirmarAsync(Pedido pedido, string[] sedes)
+        {
+            foreach (string sede in sedes)
             {
                 try
                 {
-                    await _enviar(Mensaje.Crear(TipoMensaje.ConfirmarReserva, _codigoSede, contactadas[i],
+                    await _enviar(Mensaje.Crear(TipoMensaje.ConfirmarReserva, _codigoSede, sede,
                                                 new ConfirmarReserva { IdPedido = pedido.Id }));
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"[Pedidos] No se pudo enviar ConfirmarReserva a {contactadas[i]}: {ex.Message}");
+                    Console.Error.WriteLine($"[Pedidos] No se pudo enviar ConfirmarReserva a {sede}: {ex.Message}");
                 }
             }
 
             _inventario.Confirmar(pedido.Id);
             pedido.Estado = EstadoPedido.Confirmado;
             await NotificarCambioAsync();
-            return pedido;
+        }
+
+        // Al iniciar: termina o cancela lo que quedó a medias y cuadra las reservas propias
+        public async Task RecuperarAsync(string[] sedes)
+        {
+            ListaDinamica<string> otras = new();
+            foreach (string sede in sedes)
+            {
+                if (sede != _codigoSede)
+                    otras.Agregar(sede);
+            }
+
+            foreach (Pedido pedido in ObtenerPedidos())
+            {
+                switch (pedido.Estado)
+                {
+                    case EstadoPedido.Pendiente:
+                        // No se sabe a quién se alcanzó a pedir: se avisa a todas
+                        await CancelarAsync(pedido, "El pedido se interrumpió por un cierre de la sede.",
+                                            otras.ComoArreglo());
+                        break;
+
+                    case EstadoPedido.Reservado:
+                        await ConfirmarAsync(pedido, SedesRemotas(pedido));
+                        break;
+
+                    case EstadoPedido.Confirmado:
+                    case EstadoPedido.Entregado:
+                        if (UsaInventarioPropio(pedido) && !_inventario.Confirmar(pedido.Id))
+                            throw new InvalidDataException(
+                                $"El pedido {pedido.Id} no coincide con las reservas del inventario.");
+                        break;
+
+                    default:    // cancelado o rechazado: no debe retener unidades
+                        _inventario.Liberar(pedido.Id);
+                        break;
+                }
+            }
+            Persistir();
+        }
+
+        private bool UsaInventarioPropio(Pedido pedido)
+        {
+            foreach (DetallePedido linea in pedido.Detalle)
+            {
+                if (linea.SedeOrigen == _codigoSede)
+                    return true;
+            }
+            return false;
+        }
+
+        private string[] SedesRemotas(Pedido pedido)
+        {
+            ListaDinamica<string> sedes = new();
+            foreach (DetallePedido linea in pedido.Detalle)
+            {
+                if (linea.SedeOrigen != _codigoSede && sedes.BuscarIndice(s => s == linea.SedeOrigen) == -1)
+                    sedes.Agregar(linea.SedeOrigen);
+            }
+            return sedes.ComoArreglo();
         }
     }
 }

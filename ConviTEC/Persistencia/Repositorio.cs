@@ -12,7 +12,14 @@ namespace ConviTEC.Persistencia
             WriteIndented = true
         };
 
-        public static void GuardarRecorrido(string rutaArchivo, EstadoRecorrido estado)
+        public static void GuardarRecorrido(string rutaArchivo, EstadoRecorrido estado) =>
+            Guardar(rutaArchivo, estado);
+
+        // Null si todavía no hay un recorrido guardado
+        public static EstadoRecorrido? CargarRecorrido(string rutaArchivo) =>
+            Cargar<EstadoRecorrido>(rutaArchivo);
+
+        public static void Guardar<T>(string rutaArchivo, T datos)
         {
             string? carpeta = Path.GetDirectoryName(rutaArchivo);
             if (!string.IsNullOrEmpty(carpeta))
@@ -20,24 +27,24 @@ namespace ConviTEC.Persistencia
 
             // Primero a un temporal y después se reemplaza, así un cierre a medias no daña el archivo
             string temporal = rutaArchivo + ".tmp";
-            File.WriteAllText(temporal, JsonSerializer.Serialize(estado, OpcionesJson));
+            File.WriteAllText(temporal, JsonSerializer.Serialize(datos, OpcionesJson));
             File.Move(temporal, rutaArchivo, overwrite: true);
         }
 
-        // Null si todavía no hay un recorrido guardado
-        public static EstadoRecorrido? CargarRecorrido(string rutaArchivo)
+        // Null si el archivo todavía no existe
+        public static T? Cargar<T>(string rutaArchivo) where T : class
         {
             if (!File.Exists(rutaArchivo))
                 return null;
 
             try
             {
-                return JsonSerializer.Deserialize<EstadoRecorrido>(File.ReadAllText(rutaArchivo), OpcionesJson)
-                       ?? throw new InvalidDataException("El archivo del recorrido está vacío.");
+                return JsonSerializer.Deserialize<T>(File.ReadAllText(rutaArchivo), OpcionesJson)
+                       ?? throw new InvalidDataException($"El archivo {rutaArchivo} está vacío.");
             }
             catch (JsonException ex)
             {
-                throw new InvalidDataException($"El archivo del recorrido está dañado: {ex.Message}", ex);
+                throw new InvalidDataException($"El archivo {rutaArchivo} está dañado: {ex.Message}", ex);
             }
         }
 

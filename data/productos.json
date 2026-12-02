@@ -1,0 +1,8 @@
+[
+  { "codigo": "P001", "nombre": "Mesa de comedor", "descripcion": "Madera, 6 puestos", "categoria": "Muebles", "precio": 85000 },
+  { "codigo": "P002", "nombre": "Silla ergonómica", "descripcion": "Con soporte lumbar", "categoria": "Muebles", "precio": 45000 },
+  { "codigo": "P003", "nombre": "Lámpara LED", "descripcion": "Luz cálida, 12 W", "categoria": "Iluminación", "precio": 9500 },
+  { "codigo": "P004", "nombre": "Taladro eléctrico", "descripcion": "650 W con maletín", "categoria": "Herramientas", "precio": 38000 },
+  { "codigo": "P005", "nombre": "Juego de destornilladores", "descripcion": "24 piezas", "categoria": "Herramientas", "precio": 12500 },
+  { "codigo": "P006", "nombre": "Estante metálico", "descripcion": "5 niveles", "categoria": "Almacenaje", "precio": 27000 }
+]

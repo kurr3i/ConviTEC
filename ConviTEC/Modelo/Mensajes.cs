@@ -12,7 +12,8 @@ namespace ConviTEC.Modelo
         ConfirmarReserva,
         LiberarReserva,
         SincronizarInventario,
-        Ping // solo para pruebas de conexión entre sedes
+        Ping, // solo para pruebas de conexión entre sedes
+        SolicitudInventario // una sede pide a otra que le envíe su inventario
     }
 
     // El "sobre": todos los mensajes viajan con esta estructura.

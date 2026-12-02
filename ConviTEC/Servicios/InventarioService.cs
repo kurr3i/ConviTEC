@@ -9,60 +9,29 @@ namespace ConviTEC.Servicios
     // Reservar NO descuenta: aparta unidades (sube Reservado). Solo Confirmar descuenta de verdad.
     // Confirmar y Liberar son idempotentes: un mensaje duplicado no cambia nada.
     //
-    // Por dentro usa arreglos nativos con búsqueda lineal. Cuando existan TablaHash y ArbolAVL,
-    // solo hay que cambiar los métodos privados Buscar* y los campos.
+    // Por dentro guarda catálogo, existencias y reservas en árboles AVL (búsqueda en O(log n)).
+    // Cuando exista la TablaHash, las reservas por pedido se pueden pasar a ella.
     public class InventarioService
     {
-        private enum EstadoReserva { Activa, Confirmada, Liberada }
+        // Se llama (dentro del bloqueo) cuando cambian las existencias o las reservas
+        public Action<EstadoInventario>? AlCambiar { get; set; }
 
-        private class Reserva
-        {
-            public string IdPedido = "";
-            public ItemCantidad[] Items = [];
-            public EstadoReserva Estado;
-        }
-
-        private Producto[] _productos = new Producto[8];
-        private int _cantidadProductos;
-        private ItemInventario[] _items = new ItemInventario[8];
-        private int _cantidadItems;
-        private Reserva[] _reservas = new Reserva[8];
-        private int _cantidadReservas;
-
+        // Clave: el código en mayúsculas, así la búsqueda no distingue mayúsculas de minúsculas
+        private readonly ArbolAVL<string, Producto> _productos = new();
+        private readonly ArbolAVL<string, ItemInventario> _items = new();
+        // Clave: el id del pedido
+        private readonly ArbolAVL<string, Reserva> _reservas = new();
         // Los manejadores de mensajes y la API usan el servicio al mismo tiempo
         private readonly object _bloqueo = new();
 
-        // ---------- Búsquedas (lo único que cambia al usar TablaHash o AVL) ----------
 
-        private int BuscarProducto(string codigo)
+        // ---------- Búsquedas ----------
+
+        private static string Clave(string? codigo)
         {
-            for (int i = 0; i < _cantidadProductos; i++)
-            {
-                if (string.Equals(_productos[i].Codigo, codigo, StringComparison.OrdinalIgnoreCase))
-                    return i;
-            }
-            return -1;
+            return Limpiar(codigo).ToUpperInvariant();
         }
 
-        private int BuscarItem(string codigo)
-        {
-            for (int i = 0; i < _cantidadItems; i++)
-            {
-                if (string.Equals(_items[i].Codigo, codigo, StringComparison.OrdinalIgnoreCase))
-                    return i;
-            }
-            return -1;
-        }
-
-        private int BuscarReserva(string idPedido)
-        {
-            for (int i = 0; i < _cantidadReservas; i++)
-            {
-                if (_reservas[i].IdPedido == idPedido)
-                    return i;
-            }
-            return -1;
-        }
 
         // ---------- Auxiliares ----------
 
@@ -96,7 +65,74 @@ namespace ConviTEC.Servicios
             return copia;
             
         }
-                // ---------- Catálogo ----------
+                // ---------- Persistencia ----------
+
+        private void Notificar()
+        {
+            AlCambiar?.Invoke(new EstadoInventario
+            {
+                Items = _items.ValoresEnOrden(),
+                Reservas = _reservas.ValoresEnOrden()
+            });
+        }
+
+        // Se llama al iniciar, con el catálogo ya registrado
+        public void Restaurar(EstadoInventario estado)
+        {
+            lock (_bloqueo)
+            {
+                foreach (ItemInventario guardado in estado.Items)
+                {
+                    if (guardado == null || !_items.IntentarObtener(Clave(guardado.Codigo), out ItemInventario item))
+                        throw new InvalidDataException("El inventario guardado tiene un producto desconocido.");
+                    if (guardado.Reservado < 0 || guardado.Reservado > guardado.Total)
+                        throw new InvalidDataException($"Las cantidades de '{item.Codigo}' son inválidas.");
+
+                    item.Total = guardado.Total;
+                    item.Reservado = guardado.Reservado;
+                }
+
+                foreach (Reserva reserva in estado.Reservas)
+                {
+                    if (reserva == null || reserva.Items == null || !_reservas.Insertar(reserva.IdPedido, reserva))
+                        throw new InvalidDataException("Hay una reserva incompleta o repetida.");
+
+                    foreach (ItemCantidad linea in reserva.Items)
+                    {
+                        if (linea == null || linea.Cantidad <= 0 || !_items.Contiene(Clave(linea.CodigoProducto)))
+                            throw new InvalidDataException($"La reserva {reserva.IdPedido} tiene una línea inválida.");
+                    }
+                }
+
+                VerificarReservado();
+            }
+        }
+
+        // Lo reservado de cada producto debe ser la suma de las reservas activas
+        private void VerificarReservado()
+        {
+            foreach (ItemInventario item in _items.ValoresEnOrden())
+            {
+                long suma = 0;
+                foreach (Reserva reserva in _reservas.ValoresEnOrden())
+                {
+                    if (reserva.Estado != EstadoReserva.Activa)
+                        continue;
+
+                    foreach (ItemCantidad linea in reserva.Items)
+                    {
+                        if (Clave(linea.CodigoProducto) == Clave(item.Codigo))
+                            suma += linea.Cantidad;
+                    }
+                }
+
+                if (suma != item.Reservado)
+                    throw new InvalidDataException(
+                        $"'{item.Codigo}' indica {item.Reservado} reservadas, pero las reservas suman {suma}.");
+            }
+        }
+
+        // ---------- Catálogo ----------
 
         // Registra el producto y le crea su inventario en cero
         public void RegistrarProducto(Producto producto)
@@ -112,7 +148,7 @@ namespace ConviTEC.Servicios
 
             lock (_bloqueo)
             {
-                if (BuscarProducto(codigo) != -1)
+                if (_productos.Contiene(Clave(codigo)))
                     throw new ArgumentException($"Ya existe un producto con el código '{codigo}'.");
 
                 var copia = new Producto
@@ -123,8 +159,8 @@ namespace ConviTEC.Servicios
                     Categoria = producto.Categoria,
                     Precio = producto.Precio
                 };
-                Arreglos.Agregar(ref _productos, ref _cantidadProductos, copia);
-                Arreglos.Agregar(ref _items, ref _cantidadItems, new ItemInventario { Codigo = codigo });
+                _productos.Insertar(Clave(codigo), copia);
+                _items.Insertar(Clave(codigo), new ItemInventario { Codigo = codigo });
             }
         }
 
@@ -133,8 +169,9 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                int pos = BuscarProducto(Limpiar(codigo));
-                return pos == -1 ? null : CopiarProducto(_productos[pos]);
+                return _productos.IntentarObtener(Clave(codigo), out Producto producto)
+                    ? CopiarProducto(producto)
+                    : null;
             }
         }
 
@@ -142,9 +179,11 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                Producto[] copia = new Producto[_cantidadProductos];
-                for (int i = 0; i < _cantidadProductos; i++)
-                    copia[i] = CopiarProducto(_productos[i]);
+                // Salen ordenados por código
+                Producto[] productos = _productos.ValoresEnOrden();
+                Producto[] copia = new Producto[productos.Length];
+                for (int i = 0; i < productos.Length; i++)
+                    copia[i] = CopiarProducto(productos[i]);
                 return copia;
             }
         }
@@ -158,12 +197,12 @@ namespace ConviTEC.Servicios
 
             lock (_bloqueo)
             {
-                int pos = BuscarItem(Limpiar(codigo));
-                if (pos == -1)
+                if (!_items.IntentarObtener(Clave(codigo), out ItemInventario item))
                     throw new ArgumentException($"El producto '{codigo}' no está registrado en el catálogo.");
 
-                _items[pos].Total += cantidad;
-                return CopiarItem(_items[pos]);
+                item.Total += cantidad;
+                Notificar();
+                return CopiarItem(item);
             }
         }
 
@@ -172,8 +211,9 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                int pos = BuscarItem(Limpiar(codigo));
-                return pos == -1 ? null : CopiarItem(_items[pos]);
+                return _items.IntentarObtener(Clave(codigo), out ItemInventario item)
+                    ? CopiarItem(item)
+                    : null;
             }
         }
 
@@ -181,9 +221,10 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                ItemInventario[] copia = new ItemInventario[_cantidadItems];
-                for (int i = 0; i < _cantidadItems; i++)
-                    copia[i] = CopiarItem(_items[i]);
+                ItemInventario[] items = _items.ValoresEnOrden();
+                ItemInventario[] copia = new ItemInventario[items.Length];
+                for (int i = 0; i < items.Length; i++)
+                    copia[i] = CopiarItem(items[i]);
                 return copia;
             }
         }
@@ -192,13 +233,14 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                ItemCantidad[] disponibles = new ItemCantidad[_cantidadItems];
-                for (int i = 0; i < _cantidadItems; i++)
+                ItemInventario[] items = _items.ValoresEnOrden();
+                ItemCantidad[] disponibles = new ItemCantidad[items.Length];
+                for (int i = 0; i < items.Length; i++)
                 {
                     disponibles[i] = new ItemCantidad
                     {
-                        CodigoProducto = _items[i].Codigo,
-                        Cantidad = _items[i].Disponible
+                        CodigoProducto = items[i].Codigo,
+                        Cantidad = items[i].Disponible
                     };
                 }
                 return disponibles;
@@ -213,16 +255,15 @@ namespace ConviTEC.Servicios
 
             lock (_bloqueo)
             {
-                int pos = BuscarItem(Limpiar(codigo));
-                if (pos == -1)
+                if (!_items.IntentarObtener(Clave(codigo), out ItemInventario item))
                     throw new ArgumentException($"El producto '{codigo}' no existe.");
 
-                ItemInventario item = _items[pos];
                 if (item.Disponible < cantidad)
                     throw new InvalidOperationException(
                         $"No hay existencias suficientes de '{item.Codigo}': disponible {item.Disponible}, solicitado {cantidad}.");
 
                 item.Total -= cantidad;
+                Notificar();
             }
         }
                 // ---------- Reservas por pedido ----------
@@ -238,35 +279,31 @@ namespace ConviTEC.Servicios
 
             lock (_bloqueo)
             {
-                int existente = BuscarReserva(id);
-                if (existente != -1)
-                    return CopiarItems(_reservas[existente].Items);
+                if (_reservas.IntentarObtener(id, out Reserva existente))
+                    return CopiarItems(existente.Items);
 
                 ItemCantidad[] pedidos = solicitados ?? [];
-                ItemCantidad[] reservados = new ItemCantidad[pedidos.Length];
-                int n = 0;
+                ListaDinamica<ItemCantidad> reservados = new();
 
                 foreach (ItemCantidad pedido in pedidos)
                 {
                     if (pedido == null || pedido.Cantidad <= 0)
                         continue;
 
-                    int pos = BuscarItem(Limpiar(pedido.CodigoProducto));
-                    if (pos == -1)
+                    if (!_items.IntentarObtener(Clave(pedido.CodigoProducto), out ItemInventario item))
                         continue;
 
-                    ItemInventario item = _items[pos];
                     int cantidad = Math.Min(pedido.Cantidad, item.Disponible);
                     if (cantidad <= 0)
                         continue;
 
                     item.Reservado += cantidad;
-                    reservados[n++] = new ItemCantidad { CodigoProducto = item.Codigo, Cantidad = cantidad };
+                    reservados.Agregar(new ItemCantidad { CodigoProducto = item.Codigo, Cantidad = cantidad });
                 }
 
-                ItemCantidad[] resultado = Arreglos.Copiar(reservados, n);
-                Arreglos.Agregar(ref _reservas, ref _cantidadReservas,
-                    new Reserva { IdPedido = id, Items = resultado, Estado = EstadoReserva.Activa });
+                ItemCantidad[] resultado = reservados.ComoArreglo();
+                _reservas.Insertar(id, new Reserva { IdPedido = id, Items = resultado, Estado = EstadoReserva.Activa });
+                Notificar();
 
                 return CopiarItems(resultado);
             }
@@ -277,11 +314,9 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                int pos = BuscarReserva(Limpiar(idPedido));
-                if (pos == -1)
+                if (!_reservas.IntentarObtener(Limpiar(idPedido), out Reserva reserva))
                     return false;
 
-                Reserva reserva = _reservas[pos];
                 if (reserva.Estado == EstadoReserva.Confirmada)
                     return true;
                 if (reserva.Estado == EstadoReserva.Liberada)
@@ -289,11 +324,12 @@ namespace ConviTEC.Servicios
 
                 foreach (ItemCantidad linea in reserva.Items)
                 {
-                    ItemInventario item = _items[BuscarItem(linea.CodigoProducto)];
+                    ItemInventario item = _items.Obtener(Clave(linea.CodigoProducto));
                     item.Reservado -= linea.Cantidad;
                     item.Total -= linea.Cantidad;
                 }
                 reserva.Estado = EstadoReserva.Confirmada;
+                Notificar();
                 return true;
             }
         }
@@ -304,20 +340,19 @@ namespace ConviTEC.Servicios
         {
             lock (_bloqueo)
             {
-                int pos = BuscarReserva(Limpiar(idPedido));
-                if (pos == -1)
+                if (!_reservas.IntentarObtener(Limpiar(idPedido), out Reserva reserva))
                     return false;
 
-                Reserva reserva = _reservas[pos];
                 if (reserva.Estado == EstadoReserva.Liberada)
                     return true;
                 if (reserva.Estado == EstadoReserva.Confirmada)
                     return false;
 
                 foreach (ItemCantidad linea in reserva.Items)
-                    _items[BuscarItem(linea.CodigoProducto)].Reservado -= linea.Cantidad;
+                    _items.Obtener(Clave(linea.CodigoProducto)).Reservado -= linea.Cantidad;
 
                 reserva.Estado = EstadoReserva.Liberada;
+                Notificar();
                 return true;
             }
         }
@@ -327,8 +362,7 @@ namespace ConviTEC.Servicios
             if (items == null)
                 return [];
 
-            ItemCantidad[] resultado = new ItemCantidad[items.Length];
-            int n = 0;
+            ListaDinamica<ItemCantidad> resultado = new();
 
             foreach (ItemCantidad item in items)
             {
@@ -339,23 +373,16 @@ namespace ConviTEC.Servicios
                 if (codigo.Length == 0)
                     continue;
 
-                int pos = -1;
-                for (int i = 0; i < n; i++)
-                {
-                    if (string.Equals(resultado[i].CodigoProducto, codigo, StringComparison.OrdinalIgnoreCase))
-                    {
-                        pos = i;
-                        break;
-                    }
-                }
+                int pos = resultado.BuscarIndice(r =>
+                    string.Equals(r.CodigoProducto, codigo, StringComparison.OrdinalIgnoreCase));
 
                 if (pos == -1)
-                    resultado[n++] = new ItemCantidad { CodigoProducto = codigo, Cantidad = item.Cantidad };
+                    resultado.Agregar(new ItemCantidad { CodigoProducto = codigo, Cantidad = item.Cantidad });
                 else
-                    resultado[pos].Cantidad += item.Cantidad;
+                    resultado.Obtener(pos).Cantidad += item.Cantidad;
             }
 
-            return Arreglos.Copiar(resultado, n);
+            return resultado.ComoArreglo();
         }
     }
 }

@@ -35,6 +35,27 @@ namespace ConviTEC.Mensajeria
             }
         }
 
+        // Pide a las demás sedes su inventario (al arrancar o desde la interfaz). No espera la
+        // respuesta: cada una contesta con SincronizarInventario cuando esté disponible.
+        public static async Task PedirInventariosAsync(BusSedes bus, string codigoSede, string[] sedes)
+        {
+            foreach (string destino in sedes)
+            {
+                if (destino == codigoSede)
+                    continue;
+
+                try
+                {
+                    await bus.EnviarAsync(Mensaje.Crear(TipoMensaje.SolicitudInventario,
+                                                        codigoSede, destino, codigoSede));
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[{codigoSede}] No se pudo pedir el inventario a {destino}: {ex.Message}");
+                }
+            }
+        }
+
         public static void Registrar(BusSedes bus, InventarioService inventario, InventarioGlobal global,
                                      string codigoSede, string[] sedes)
         {
@@ -93,6 +114,18 @@ namespace ConviTEC.Mensajeria
                 Console.WriteLine($"[{codigoSede}] Liberar {liberacion.IdPedido}: " +
                                   (aplicado ? "aplicado" : "no había reserva activa"));
                 await PublicarInventarioAsync(bus, inventario, codigoSede, sedes);
+            });
+
+            // Otra sede (por ejemplo, recién reiniciada) pide el inventario de esta
+            bus.Suscribir(TipoMensaje.SolicitudInventario, async mensaje =>
+            {
+                var contenido = new SincronizarInventario
+                {
+                    Sede = codigoSede,
+                    Inventario = inventario.ObtenerDisponibles()
+                };
+                await bus.EnviarAsync(Mensaje.Crear(TipoMensaje.SincronizarInventario, codigoSede,
+                                                    mensaje.Origen, contenido));
             });
 
             // Otra sede avisa cómo quedó su inventario

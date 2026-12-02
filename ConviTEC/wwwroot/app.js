@@ -38,14 +38,63 @@ const colsPedido = [
   ['Sedes', p => esc(sedesDe(p))], ['Monto', p => crc(p.monto), 'n']
 ];
 
+// ---------- Ventas y estadísticas ----------
+const unidadesDe = v => (v.detalle || []).reduce((suma, d) => suma + d.cantidad, 0);
+const lineasVenta = v => (v.detalle || []).map(d =>
+  `${esc(d.nombre || d.codigoProducto)} × ${d.cantidad} a ${crc(d.precioUnitario)} = <b>${crc(d.subtotal)}</b>`).join('<br>');
+const indicador = (titulo, valor) => `<div class="panel"><h2>${titulo}</h2><div class="cifra">${valor}</div></div>`;
+const productoEstrella = p => `<div class="panel"><h2>Producto estrella (mayores ingresos)</h2>${p ?
+  `<div class="cifra">${esc(p.nombre)}</div><p>${p.unidades} unidades · ${crc(p.ingresos)} en ingresos</p>` :
+  '<p class="vacio">Aún no hay ventas.</p>'}</div>`;
+
+// Fecha local en formato AAAA-MM-DD, igual al que entregan los <input type="date">
+const diaDe = f => new Date(f).toLocaleDateString('en-CA');
+const filtrarPorFecha = (ventas, desde, hasta) => ventas.filter(v =>
+  (!desde || diaDe(v.fecha) >= desde) && (!hasta || diaDe(v.fecha) <= hasta));
+
+// Indicadores y tabla de las ventas que se están mostrando
+function resumenVentas(ventas) {
+  const total = ventas.reduce((suma, v) => suma + v.monto, 0);
+  const unidades = ventas.reduce((suma, v) => suma + unidadesDe(v), 0);
+  return `<div class="grid">${indicador('Ventas', ventas.length)}
+    ${indicador('Unidades vendidas', unidades)}${indicador('Ingresos', crc(total))}</div>` +
+    tabla(colsVenta, ventas, 'No hay ventas registradas en este periodo.');
+}
+
+// Barra proporcional al producto con más unidades (el primero de la lista)
+const barra = (valor, maximo) =>
+  `<div class="barra" aria-hidden="true"><span style="width:${Math.round(100 * valor / (maximo || 1))}%"></span></div>`;
+const colsMasVendidosCon = maximo => [...colsMasVendidos, ['Comparación', p => barra(p.unidades, maximo)]];
+
+const colsVenta = [
+  ['Venta', v => esc(v.id)], ['Pedido', v => esc(v.pedidoId)], ['Fecha', v => fecha(v.fecha)],
+  ['Sede', v => esc(v.sede)], ['Productos', lineasVenta], ['Monto', v => crc(v.monto), 'n']
+];
+const colsMasVendidos = [
+  ['Código', p => esc(p.codigoProducto)], ['Producto', p => esc(p.nombre)],
+  ['Unidades', p => p.unidades, 'n'], ['Ingresos', p => crc(p.ingresos), 'n']
+];
+const colsPeores = [
+  ['Pedido', p => esc(p.pedidoId)], ['Monto', p => crc(p.monto), 'n'],
+  ['Traslado', p => min(p.tiempoTraslado), 'n'], ['Rendimiento', p => crc(p.rendimiento) + '/min', 'n']
+];
+
 const vistas = {
   catalogo: ['Catálogo global', async () => {
     const d = await api('/catalogo-global');
     const sedes = [...new Set(d.flatMap(p => (p.existencias || []).map(e => e.sede)))];
     const cant = (p, s) => (p.existencias || []).find(e => e.sede === s)?.cantidad ?? '—';
-    return tabla([['Código', p => esc(p.codigo)], ['Producto', p => `<b>${esc(p.nombre)}</b><br><small>${esc(p.descripcion)}</small>`],
+    const estados = (await api('/sincronizacion')).map(e =>
+      `${esc(e.sede)}: ${e.actualizado ? fecha(e.actualizado) : '<b>sin datos</b>'}`).join(' · ');
+    return `<div class="panel"><div class="fila"><span>Última copia recibida — ${estados}</span>
+      <button class="b sec" id="cSync">Actualizar inventarios</button></div></div>` +
+      tabla([['Código', p => esc(p.codigo)], ['Producto', p => `<b>${esc(p.nombre)}</b><br><small>${esc(p.descripcion)}</small>`],
       ['Categoría', p => esc(p.categoria)], ['Precio', p => crc(p.precio), 'n'],
       ...sedes.map(s => [esc(s), p => cant(p, s), 'n'])], d, 'El catálogo global está vacío.');
+  }, () => $('#cSync').onclick = async () => {
+    toast((await api('/sincronizacion', 'POST')).mensaje);
+    // Las respuestas llegan por mensajes: se espera un momento antes de repintar
+    setTimeout(() => $('#cSync') && mostrar('catalogo'), 1500);
   }],
   inventario: ['Inventario local', async () => {
     const d = await api('/inventario');
@@ -104,14 +153,22 @@ const vistas = {
   }],
   pedidos: ['Historial de pedidos', async () => tabla(colsPedido, await api('/pedidos'))],
   entregas: ['Entregas pendientes', async () => {
-    const p = await api('/pedidos/pendientes');
-    return tabla(colsPedido.filter(c => c[0] !== 'Estado'), p, 'No hay pedidos pendientes de entrega.') +
-      `<div class="panel"><div class="fila"><button class="b" id="eCalc" ${p.length ? '' : 'disabled'}>Calcular siguiente entrega</button></div><div id="eRes"></div></div>`;
+    const p = await api('/pedidos/pendientes'), s = await api('/salidas');
+    const aviso = `<div class="panel"><div class="fila">
+      <span>${s.enCurso ? 'Salida en ruta.' : 'Próxima salida: ' + fecha(s.proxima) + '.'}
+      Pedidos en esta salida: <b>${s.listos}</b> · En espera: <b>${s.enEspera}</b></span>
+      <button class="b sec" id="eSim" ${s.enCurso || !s.enEspera ? 'disabled' : ''}>Simular salida ahora</button></div></div>`;
+    return aviso + tabla(colsPedido.filter(c => c[0] !== 'Estado'), p, 'No hay pedidos pendientes de entrega.') +
+      `<div class="panel"><div class="fila"><button class="b" id="eCalc" ${s.listos ? '' : 'disabled'}>Calcular siguiente entrega</button></div><div id="eRes"></div></div>`;
   }, () => {
+    $('#eSim').onclick = async () => {
+      toast((await api('/salidas/simular', 'POST')).mensaje);
+      mostrar('entregas');
+    };
     const calc = $('#eCalc');
     calc.onclick = async () => {
       const r = await api('/entregas/siguiente');
-      if (!r || !r.destino) { $('#eRes').innerHTML = '<div class="msg mal">No quedan destinos alcanzables desde la ubicación actual.</div>'; return; }
+      if (!r || !r.destino) { $('#eRes').innerHTML = '<div class="msg mal">No hay entregas en esta salida.</div>'; return; }
       $('#eRes').innerHTML = `<h2>Siguiente: ${esc(r.destino)} (${min(r.tiempo)})</h2>${rutaHtml(r.camino)}
         <p>Pedidos en esta visita: ${esc((r.pedidos || []).join(', '))}</p>
         <button class="b" id="eOk">Entregar y continuar</button>`;
@@ -123,17 +180,38 @@ const vistas = {
       };
     };
   }],
-  ventas: ['Historial de ventas', async () => tabla([
-    ['Venta', v => esc(v.id)], ['Pedido', v => esc(v.pedidoId)], ['Fecha', v => fecha(v.fecha)], ['Sede', v => esc(v.sede)],
-    ['Productos', v => (v.detalles || []).map(d => `${esc(d.nombre || d.codigo)} × ${d.cantidad} a ${crc(d.precio)}`).join('<br>')],
-    ['Monto', v => crc(v.monto), 'n']], await api('/ventas'))],
+  ventas: ['Historial de ventas', async () => {
+    const d = await api('/ventas');
+    vistas.ventas.datos = d;
+    return `<div class="panel"><div class="fila">
+        <label>Desde<input id="vDesde" type="date"></label>
+        <label>Hasta<input id="vHasta" type="date"></label>
+        <button class="b sec" id="vLimpiar">Quitar filtro</button></div></div>
+      <div id="vRes">${resumenVentas(d)}</div>`;
+  }, () => {
+    const pintar = () => {
+      const desde = $('#vDesde').value, hasta = $('#vHasta').value;
+      if (desde && hasta && desde > hasta) return toast('La fecha inicial no puede ser posterior a la final.', true);
+      $('#vRes').innerHTML = resumenVentas(filtrarPorFecha(vistas.ventas.datos, desde, hasta));
+    };
+    $('#vDesde').onchange = $('#vHasta').onchange = pintar;
+    $('#vLimpiar').onclick = () => { $('#vDesde').value = $('#vHasta').value = ''; pintar(); };
+  }],
   estadisticas: ['Estadísticas', async () => {
-    const e = await api('/estadisticas'), s = e.productoEstrella;
-    return `<div class="grid"><div class="panel"><h2>Producto estrella</h2>${s ?
-      `<div class="cifra">${esc(s.nombre)}</div><p>${s.unidades} unidades · ${crc(s.ingresos)} en ingresos</p>` :
-      '<p class="vacio">Aún no hay ventas.</p>'}</div></div><h2>Peores pedidos</h2><p>Rendimiento = monto de la venta ÷ tiempo de traslado.</p>` +
-      tabla([['Pedido', p => esc(p.pedidoId)], ['Monto', p => crc(p.monto), 'n'], ['Traslado', p => min(p.tiempo), 'n'],
-        ['Rendimiento', p => crc(p.rendimiento) + '/min', 'n']], e.peoresPedidos, 'Aún no hay pedidos entregados.');
+    const limite = vistas.estadisticas.limite || 5;
+    const e = await api('/estadisticas?limite=' + limite);
+    const opciones = [5, 10, 20].map(n => `<option ${n === limite ? 'selected' : ''}>${n}</option>`).join('');
+    return `<div class="panel"><div class="fila">
+        <label>Resultados por lista<select id="estLimite">${opciones}</select></label></div></div>
+      ${productoEstrella(e.productoEstrella)}
+      <h2>Productos más vendidos</h2>
+      ${tabla(colsMasVendidosCon(e.masVendidos[0]?.unidades), e.masVendidos, 'Aún no hay productos vendidos.')}
+      <h2>Peores pedidos</h2>
+      <p>Rendimiento = monto de la venta ÷ tiempo de traslado.</p>
+      ${tabla(colsPeores, e.peoresPedidos, 'Aún no hay pedidos entregados.')}`;
+  }, () => $('#estLimite').onchange = ev => {
+    vistas.estadisticas.limite = Number(ev.target.value);
+    mostrar('estadisticas');
   }]
 };
 

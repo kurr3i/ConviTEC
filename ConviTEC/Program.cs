@@ -75,17 +75,33 @@ namespace ConviTEC
                 Console.Error.WriteLine($"[Distribución] {ex.Message} El recorrido empieza desde la sede.");
             }
 
-            // Usuario y clave desde variables de entorno
-            string rabbitUsuario = builder.Configuration["RABBIT_USUARIO"] ?? "convitec";
-            string rabbitClave = builder.Configuration["RABBIT_CLAVE"] ?? "";
+            // Conexión a RabbitMQ: entorno, archivo local o configuración de la sede
+            ConfiguracionRabbit rabbit;
+            try
+            {
+                rabbit = ConfiguracionRabbit.Resolver(builder.Configuration, Path.Combine(raiz, "config"), rabbitHost);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return;
+            }
 
             // Inicializar el bus de mensajes (RabbitMQ)
-            await using var bus = new BusSedes(codigoSede, sedes, rabbitHost, rabbitUsuario, rabbitClave);
+            await using var bus = new BusSedes(codigoSede, sedes, rabbit.Host, rabbit.Usuario, rabbit.Clave);
             
             
             // Inventario de la sede y copia del inventario de las demás
             var inventario = new InventarioService();
-            DatosDemo.Cargar(inventario, codigoSede);   // TODO: reemplazar por la carga desde archivos (Repositorio)
+            try
+            {
+                DatosSede.Cargar(inventario, Path.Combine(raiz, "data"), carpetaDatos, codigoSede);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is ArgumentException)
+            {
+                Console.Error.WriteLine($"No se pudieron cargar los datos de la sede: {ex.Message}");
+                return;
+            }
             var inventarioGlobal = new InventarioGlobal();
 
             // Avisa a las otras sedes cómo quedó el inventario de esta
@@ -107,6 +123,10 @@ namespace ConviTEC
             // Presentarse: las otras sedes guardan este inventario (y las que arranquen después
             // recibirán el suyo cuando esta sede ya esté escuchando)
             await sincronizarInventario();
+            // Pedir el de las demás: la copia global vive en memoria y se pierde al reiniciar
+            Func<Task> pedirInventarios =
+                () => ManejadoresInventario.PedirInventariosAsync(bus, codigoSede, sedes);
+            await pedirInventarios();
 
 
             // Pedidos: las solicitudes esperan la respuesta hasta 10 segundos
@@ -115,7 +135,31 @@ namespace ConviTEC
                 enviar: bus.EnviarAsync,
                 alCambiarInventario: sincronizarInventario);
 
-            // TODO: recuperar el estado desde los archivos (Repositorio)
+            // Historial de pedidos: se recupera y desde aquí cada cambio se guarda
+            string rutaPedidos = Path.Combine(carpetaDatos, "pedidos.json");
+            try
+            {
+                Pedido[] guardados = Repositorio.Cargar<Pedido[]>(rutaPedidos) ?? [];
+                ValidadorIntegridad.ValidarPedidos(guardados, inventario);
+                pedidos.Restaurar(guardados);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
+            {
+                // No se continúa: guardar encima borraría el historial
+                Console.Error.WriteLine($"No se pudo recuperar el historial de pedidos: {ex.Message}");
+                return;
+            }
+            pedidos.AlCambiar = historial => Repositorio.Guardar(rutaPedidos, historial);
+
+            try
+            {
+                await pedidos.RecuperarAsync(sedes);
+            }
+            catch (InvalidDataException ex)
+            {
+                Console.Error.WriteLine($"Los datos guardados no son consistentes: {ex.Message}");
+                return;
+            }
 
             var app = builder.Build();
 
@@ -138,15 +182,28 @@ namespace ConviTEC
             // pedidos                -> /api/pedidos, /api/pedidos/pendientes
             app.MapPedidos(pedidos);
             // sede y catálogo global -> /api/sede, /api/catalogo-global
-            app.MapSede(codigoSede, nombreSede, sedes, inventario, inventarioGlobal);
+            app.MapSede(codigoSede, nombreSede, sedes, inventario, inventarioGlobal, pedirInventarios);
             // ventas y estadísticas  -> /api/ventas, /api/estadisticas
+            app.MapVentas(new EstadisticasService(pedidos.ObtenerPedidos, codigoSede));
 
             
 
             // Distribución
             app.MapGet("/api/destinos", () => Results.Ok(distribucion.ObtenerDestinos()));
 
-            MapearEntregas(app, distribucion, rutaRecorrido,
+            // Salidas de las 11:00 a. m. y las 3:00 p. m.
+            var salidas = new SalidasService();
+            string rutaSalidas = Path.Combine(carpetaDatos, "salidas.json");
+            try
+            {
+                salidas.RestaurarEstado(Repositorio.Cargar<EstadoSalidas>(rutaSalidas) ?? new EstadoSalidas());
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException)
+            {
+                Console.Error.WriteLine($"[Salidas] {ex.Message} Se usa el horario normal.");
+            }
+
+            MapearEntregas(app, distribucion, rutaRecorrido, salidas, rutaSalidas,
                 obtenerPendientes: pedidos.ObtenerPendientesParaEntrega,
                 marcarEntregados: pedidos.MarcarEntregados);
 
@@ -156,19 +213,41 @@ namespace ConviTEC
         // DistribucionService no conoce los pedidos: los recibe de afuera y devuelve
         // cuáles se entregaron, así no queda una dependencia circular con PedidoService
         private static void MapearEntregas(WebApplication app, DistribucionService distribucion, string rutaRecorrido,
-            Func<EntregaPendiente[]> obtenerPendientes, Action<string[], int> marcarEntregados)
+            SalidasService salidas, string rutaSalidas, Func<EntregaPendiente[]> obtenerPendientes, Action<string[], int> marcarEntregados)
         {
             // Evita que dos solicitudes muevan el vehículo al mismo tiempo
             object bloqueo = new();
+
+            app.MapGet("/api/salidas", () =>
+            {
+                lock (bloqueo)
+                {
+                    EntregaPendiente[] todos = obtenerPendientes();
+                    int listos = salidas.Filtrar(todos).Length;
+                    return Results.Ok(new { proxima = salidas.ProximaSalida(), enCurso = salidas.EnCurso,
+                                            listos, enEspera = todos.Length - listos });
+                }
+            });
+
+            app.MapPost("/api/salidas/simular", () =>
+            {
+                lock (bloqueo)
+                {
+                    if (!salidas.Simular())
+                        return Results.Conflict(new { mensaje = "Ya hay una salida en ruta." });
+                    Repositorio.Guardar(rutaSalidas, salidas.ObtenerEstado());
+                    return Results.Ok(new { mensaje = "Salida iniciada con los pedidos confirmados." });
+                }
+            });
 
             app.MapGet("/api/entregas/siguiente", () =>
             {
                 PropuestaEntrega? propuesta;
                 lock (bloqueo)
-                    propuesta = distribucion.CalcularSiguiente(obtenerPendientes());
+                    propuesta = distribucion.CalcularSiguiente(salidas.Filtrar(obtenerPendientes()));
 
                 if (propuesta == null)
-                    return Results.Ok(new { destino = (string?)null, mensaje = "No quedan destinos alcanzables desde la ubicación actual." });
+                    return Results.Ok(new { destino = (string?)null, mensaje = "No hay entregas en esta salida. Los pedidos nuevos esperan la siguiente." });
                 return Results.Ok(propuesta);
             });
 
@@ -177,9 +256,12 @@ namespace ConviTEC
                 ResultadoEntrega? resultado;
                 lock (bloqueo)
                 {
-                    resultado = distribucion.EntregarSiguiente(obtenerPendientes());
+                    DateTime corte = salidas.Corte;
+                    resultado = distribucion.EntregarSiguiente(salidas.Filtrar(obtenerPendientes()));
                     if (resultado != null)
                     {
+                        salidas.RegistrarEntrega(corte, resultado.Finalizado);
+                        Repositorio.Guardar(rutaSalidas, salidas.ObtenerEstado());
                         marcarEntregados(resultado.PedidosEntregados, resultado.TiempoTotal);
                         Repositorio.GuardarRecorrido(rutaRecorrido, distribucion.ObtenerEstado());
                     }

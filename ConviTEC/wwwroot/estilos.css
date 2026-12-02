@@ -36,6 +36,8 @@ button.b:disabled{opacity:.5;cursor:not-allowed}
 .ruta span.fin{background:var(--acento)}.ruta i{color:var(--suave);font-style:normal}
 .cifra{font-size:30px;font-weight:800;letter-spacing:-1px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.barra{min-width:120px;height:10px;margin-top:6px;background:var(--borde);border-radius:99px;overflow:hidden}
+.barra span{display:block;height:100%;background:var(--acento)}
 #toast{position:fixed;bottom:20px;right:20px;background:var(--tinta);color:#fff;padding:12px 18px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:360px}
 #toast.on{opacity:1}#toast.err{background:var(--mal)}
 @media(max-width:760px){body{grid-template-columns:1fr}aside{position:static;height:auto}nav{flex-direction:row;flex-wrap:wrap}main{padding:18px}}
