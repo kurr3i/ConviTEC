@@ -16,17 +16,20 @@ namespace ConviTEC.Servicios
         // Se llama (dentro del bloqueo) cuando cambian las existencias o las reservas
         public Action<EstadoInventario>? AlCambiar { get; set; }
 
-        // Clave: el código en mayúsculas, así la búsqueda no distingue mayúsculas de minúsculas
+        //la variable _productos almacena los productos registrados en el catálogo, donde la clave es el código del producto en mayúsculas 
+        //y sin espacios al principio o al final. Esto permite una búsqueda eficiente de los productos registrados en el catálogo.
         private readonly ArbolAVL<string, Producto> _productos = new();
+        //la variable _items almacena los items de inventario, donde la clave es el código del producto en mayúsculas 
+        //y sin espacios al principio o al final. Esto permite una búsqueda eficiente de los items de inventario asociados a cada producto registrado en el catálogo.
         private readonly ArbolAVL<string, ItemInventario> _items = new();
-        // Clave: el id del pedido
+        // la variable _reservas almacena las reservas de productos por pedido, donde la clave es el identificador del pedido.
         private readonly ArbolAVL<string, Reserva> _reservas = new();
         // Los manejadores de mensajes y la API usan el servicio al mismo tiempo
         private readonly object _bloqueo = new();
 
 
         // ---------- Búsquedas ----------
-
+        // Convierte el código a mayúsculas y quita espacios al principio y al final
         private static string Clave(string? codigo)
         {
             return Limpiar(codigo).ToUpperInvariant();
@@ -34,7 +37,7 @@ namespace ConviTEC.Servicios
 
 
         // ---------- Auxiliares ----------
-
+        // Quita espacios al principio y al final, y convierte null a ""
         private static string Limpiar(string? texto)
         {
             return (texto ?? "").Trim();
